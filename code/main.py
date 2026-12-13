@@ -1,6 +1,6 @@
 
 from __future__ import annotations
-
+import os
 import json
 import sys
 from collections import Counter
@@ -20,7 +20,7 @@ from optimizer import BudgetOptimizer
 from ab_test_analyzer import analyze_ab_tests
 from utils import save_output
 from validator import validate_allocation
-
+from creative_pipeline import inspect_allocated_creatives
 
 # =============================================================
 # CONFIGURATION
@@ -30,7 +30,7 @@ EXPECTED_REQUEST_COUNT = 500
 
 # True: process selected debug cases.
 # False: process all 500 requests.
-DEBUG_MODE = True
+DEBUG_MODE = False
 
 EXTRA_DEBUG_CASES = {
     "case_36",
@@ -170,36 +170,35 @@ def normalize_evidence(optimizer):
     return evidence_refs, evidence_details
 
 
+
 def merge_evidence(existing, additional):
-    """Merge structured evidence while preserving order and uniqueness."""
+    """Merge evidence while preserving distinct details for each source."""
     merged = []
     seen = set()
 
     for item in (existing or []) + (additional or []):
         if isinstance(item, dict):
             source_id = str(item.get("source_id", "")).strip()
-
-            if not source_id:
-                continue
-
-            if source_id in seen:
-                continue
-
-            seen.add(source_id)
-            merged.append(item)
+            detail = str(item.get("detail", "")).strip()
 
         else:
             source_id = str(item).strip()
+            detail = ""
 
-            if not source_id or source_id in seen:
-                continue
+        if not source_id:
+            continue
 
-            seen.add(source_id)
+        key = (source_id, detail)
 
-            merged.append({
-                "source_id": source_id,
-                "detail": "",
-            })
+        if key in seen:
+            continue
+
+        seen.add(key)
+
+        merged.append({
+            "source_id": source_id,
+            "detail": detail,
+        })
 
     return merged
 
@@ -463,7 +462,38 @@ def main() -> None:
     print("\n[3/5] Initializing optimizer and explainer...")
 
     explainer = Explainer(llm_client=None)
+        # Initialize Gemini creative inspection once for the whole run.
+    # The inspector's cache avoids paying for the same media twice.
+    creative_inspector = None
 
+    if os.getenv("GEMINI_API_KEY"):
+        try:
+            from vlm_inspector import VLMInspector
+
+            cache_path = (
+                dataset_dir.parent
+                / "output"
+                / "creative_inspection_cache.json"
+            )
+
+            creative_inspector = VLMInspector(
+                dataset_dir=dataset_dir,
+                cache_path=cache_path,
+            )
+
+            print("Gemini creative inspection: ENABLED")
+            print(f"Creative inspection cache: {cache_path}")
+
+        except Exception as exc:
+            print(
+                "WARNING: Gemini creative inspection could not "
+                f"be initialized: {exc}"
+            )
+    else:
+        print(
+            "WARNING: GEMINI_API_KEY is not configured. "
+            "Creative inspection is disabled."
+        )
     results: list[dict[str, Any]] = []
     extraction_summary = Counter()
     allocation_method_counts = Counter()
@@ -735,7 +765,54 @@ def main() -> None:
         )
 
         total_ab_comparisons += len(ab_comparisons)
+                # -----------------------------------------------------
+        # 4C.6 Inspect creatives of allocated ads
+        # -----------------------------------------------------
 
+        print("\n--- CREATIVE INSPECTION ---")
+
+        creative_recommendations = []
+        creative_evidence = []
+
+        creative_stats = {
+            "selected_ads": 0,
+            "ads_with_media": 0,
+            "assets_inspected": 0,
+            "frames_inspected": 0,
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "total_tokens": 0,
+            "inspection_errors": 0,
+        }
+
+        if creative_inspector is not None:
+            (
+                creative_recommendations,
+                creative_evidence,
+                creative_stats,
+            ) = inspect_allocated_creatives(
+                subgraph=subG,
+                allocations=allocation.get("allocations", []),
+                inspector=creative_inspector,
+                max_total_recommendations=5,
+            )
+
+            evidence_details = merge_evidence(
+                evidence_details,
+                creative_evidence,
+            )
+
+        print(
+            "Creative recommendations: "
+            f"{len(creative_recommendations)}"
+        )
+        print("Creative inspection stats:")
+        print(json_safe(creative_stats))
+
+        if creative_recommendations:
+            print(json_safe(creative_recommendations))
+        else:
+            print("No creative recommendations generated.")
         print(
             "Completed A/B comparisons analyzed: "
             f"{len(ab_comparisons)}"
@@ -834,7 +911,9 @@ def main() -> None:
                     candidate_diagnostics
                 ),
 
-                "creative_recommendations_json": json_safe([]),
+                "creative_recommendations_json": json_safe(
+                    creative_recommendations
+                ),
 
                 # Store completed A/B analysis here.
                 "comparisons_json": json_safe(ab_comparisons),

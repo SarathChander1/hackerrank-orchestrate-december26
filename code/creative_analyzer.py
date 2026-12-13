@@ -125,7 +125,7 @@ def analyze_creative_inspection(
         if not isinstance(asset, Mapping):
             continue
 
-        if asset.get("status") != "inspected":
+        if asset.get("status") not in {"inspected", "partial"}:
             continue
 
         media_path = str(asset.get("media_path", ""))
