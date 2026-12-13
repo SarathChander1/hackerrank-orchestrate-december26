@@ -49,7 +49,7 @@ def _latest_reports(
     report_type: str,
     cutoff: str,
 ) -> list[dict[str, Any]]:
-    """Return the latest published report for each metric/event."""
+    """Select the latest report per event or metric/window."""
 
     latest: dict[str, dict[str, Any]] = {}
 
@@ -71,16 +71,14 @@ def _latest_reports(
 
         reported_on = _date_text(report.get("reported_on"))
 
-        # A report without a publication date cannot support
-        # a point-in-time decision.
         if not reported_on or reported_on > cutoff:
             continue
 
         if report_type == "OutcomeReport":
-            key = str(report.get("event", ""))
+            key = str(report.get("event", "")).strip()
         else:
             key = (
-                f"{report.get('metric', '')}:"
+                f"{str(report.get('metric', '')).strip()}:"
                 f"{report.get('window_days', '')}"
             )
 
@@ -97,21 +95,77 @@ def _latest_reports(
     return list(latest.values())
 
 
+def _randomization_assessment(
+    assignment_methods: list[str],
+) -> tuple[str, str]:
+    """Assess whether assignment descriptions explicitly indicate randomization."""
+
+    if not assignment_methods:
+        return (
+            "not_established",
+            "No assignment method was recorded.",
+        )
+
+    normalized = [method.lower() for method in assignment_methods]
+
+    random_terms = ("random", "randomized", "randomly")
+    nonrandom_terms = (
+        "non-random",
+        "nonrandom",
+        "not randomized",
+        "not random",
+        "manual assignment",
+        "geographic split",
+    )
+
+    has_random = any(
+        any(term in method for term in random_terms)
+        for method in normalized
+    )
+
+    has_nonrandom = any(
+        any(term in method for term in nonrandom_terms)
+        for method in normalized
+    )
+
+    if has_random and not has_nonrandom:
+        return (
+            "randomization_reported",
+            "Assignment descriptions explicitly report random allocation. "
+            "This supports a randomized comparison, but does not establish "
+            "statistical significance or eliminate every possible bias.",
+        )
+
+    if has_nonrandom:
+        return (
+            "not_randomized_or_unclear",
+            "Assignment descriptions indicate a non-random or potentially "
+            "non-random allocation method. Treat arm differences as "
+            "observational rather than causal.",
+        )
+
+    return (
+        "not_established",
+        "The assignment descriptions do not establish random allocation.",
+    )
+
+
 def _format_arm_finding(
     arm_id: str,
     delivery_ids: list[str],
     spend: float,
     outcome_count: float | None,
     primary_status: str,
+    secondary_numerator: float | None,
+    secondary_denominator: float | None,
     secondary_value: float | None,
+    secondary_window: str | None,
     secondary_status: str,
     secondary_metric: str,
     operator: str,
     limit: float | None,
     meets_limit: bool | None,
 ) -> str:
-    delivery_text = ", ".join(delivery_ids)
-
     if outcome_count is None:
         primary_text = (
             f"qualifying outcomes unavailable ({primary_status})"
@@ -119,8 +173,7 @@ def _format_arm_finding(
         cost_text = "cost per outcome unavailable"
     else:
         primary_text = (
-            f"{outcome_count:g} qualifying outcomes "
-            f"({primary_status})"
+            f"{outcome_count:g} qualifying outcomes ({primary_status})"
         )
         cost_text = (
             f"${spend / outcome_count:.2f} per outcome"
@@ -135,8 +188,12 @@ def _format_arm_finding(
     else:
         secondary_text = (
             f"{secondary_metric}={secondary_value:.2f}% "
+            f"from {secondary_numerator:g}/{secondary_denominator:g} "
             f"({secondary_status})"
         )
+
+        if secondary_window:
+            secondary_text += f", {secondary_window}-day window"
 
     if meets_limit is True:
         guardrail_text = f"passes {operator} {limit:g}%"
@@ -146,7 +203,7 @@ def _format_arm_finding(
         guardrail_text = "guardrail result cannot yet be established"
 
     return (
-        f"{arm_id}: deliveries [{delivery_text}], "
+        f"{arm_id}: deliveries [{', '.join(delivery_ids)}], "
         f"spend ${spend:.2f}, {primary_text}, {cost_text}; "
         f"{secondary_text}, {guardrail_text}."
     )
@@ -156,13 +213,6 @@ def analyze_ab_tests(
     subgraph,
     request: dict[str, Any],
 ) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
-    """
-    Analyze case-specific A/B tests already filtered by SubgraphExtractor.
-
-    Returns:
-        comparisons: objects suitable for comparisons_json
-        evidence: source_id/detail objects for evidence_refs_json
-    """
 
     cutoff = _date_text(request.get("as_of"))
     success_event = str(request.get("success_event") or "").strip()
@@ -226,7 +276,9 @@ def analyze_ab_tests(
         arm_ids: list[str] = []
         varied: set[str] = set()
         held_fixed: set[str] = set()
+        assignment_methods: list[str] = []
         comparison_evidence: list[dict[str, str]] = []
+        arm_results: list[dict[str, Any]] = []
 
         for arm_id, assignments in sorted(arms.items()):
             arm_ids.append(arm_id)
@@ -234,7 +286,7 @@ def analyze_ab_tests(
             unique_assignments: dict[str, dict[str, Any]] = {}
 
             for assignment in assignments:
-                delivery_id = str(assignment.get("delivery_id"))
+                delivery_id = str(assignment.get("delivery_id") or "")
                 unique_assignments[delivery_id] = assignment
 
                 changed = str(
@@ -243,11 +295,16 @@ def analyze_ab_tests(
                 fixed = str(
                     assignment.get("held_fixed") or ""
                 ).strip()
+                method = str(
+                    assignment.get("assignment_method") or ""
+                ).strip()
 
                 if changed:
                     varied.add(changed)
                 if fixed:
                     held_fixed.add(fixed)
+                if method:
+                    assignment_methods.append(method)
 
                 source_id = str(
                     assignment.get("source_id") or ""
@@ -257,23 +314,22 @@ def analyze_ab_tests(
                     comparison_evidence.append({
                         "source_id": source_id,
                         "detail": (
-                            f"{comparison_id} / {arm_id}: "
-                            "A/B assignment and experimental design."
+                            f"{comparison_id}/{arm_id}: "
+                            "assignment method and experimental design."
                         ),
                     })
 
             delivery_ids = sorted(unique_assignments)
+
             total_spend = 0.0
             outcome_total = 0.0
             outcome_records = 0
             outcome_pending = False
             outcome_missing = False
 
-            secondary_numerator = 0.0
-            secondary_denominator = 0.0
-            secondary_records = 0
-            secondary_pending = False
-            secondary_missing = False
+            secondary_groups: dict[
+                int | None, dict[str, Any]
+            ] = {}
 
             for delivery_id in delivery_ids:
                 delivery_node, delivery = deliveries[delivery_id]
@@ -282,7 +338,6 @@ def analyze_ab_tests(
                 if spend is not None:
                     total_spend += spend
 
-                # Primary outcome: use only the requested success event.
                 outcome_reports = _latest_reports(
                     subgraph,
                     delivery_node,
@@ -292,45 +347,43 @@ def analyze_ab_tests(
                 )
 
                 matching_outcomes = [
-                    report
-                    for report in outcome_reports
+                    report for report in outcome_reports
                     if str(report.get("event", "")).strip()
                     == success_event
                 ]
 
                 if not matching_outcomes:
                     outcome_missing = True
-                else:
-                    for report in matching_outcomes:
-                        count = _as_float(report.get("count"))
 
-                        if count is None:
-                            outcome_missing = True
-                            continue
+                for report in matching_outcomes:
+                    count = _as_float(report.get("count"))
 
-                        outcome_records += 1
-                        outcome_total += count
+                    if count is None:
+                        outcome_missing = True
+                        continue
 
-                        if report.get("availability_status") != "confirmed":
-                            outcome_pending = True
+                    outcome_records += 1
+                    outcome_total += count
 
-                        report_id = str(
-                            report.get("source_id")
-                            or report.get("report_id")
-                            or ""
-                        )
+                    if report.get("availability_status") != "confirmed":
+                        outcome_pending = True
 
-                        if report_id:
-                            comparison_evidence.append({
-                                "source_id": report_id,
-                                "detail": (
-                                    f"{comparison_id} / {arm_id}: "
-                                    f"{success_event}={count:g} "
-                                    f"for {delivery_id}."
-                                ),
-                            })
+                    report_id = str(
+                        report.get("source_id")
+                        or report.get("report_id")
+                        or ""
+                    )
 
-                # Secondary metric: pool counts, never average rates.
+                    if report_id:
+                        comparison_evidence.append({
+                            "source_id": report_id,
+                            "detail": (
+                                f"{comparison_id}/{arm_id}: "
+                                f"{success_event}={count:g} "
+                                f"for {delivery_id}."
+                            ),
+                        })
+
                 secondary_reports = _latest_reports(
                     subgraph,
                     delivery_node,
@@ -340,54 +393,65 @@ def analyze_ab_tests(
                 )
 
                 matching_secondary = [
-                    report
-                    for report in secondary_reports
+                    report for report in secondary_reports
                     if str(report.get("metric", "")).strip()
                     == secondary_metric
                 ]
 
                 if not matching_secondary:
-                    secondary_missing = True
-                else:
-                    for report in matching_secondary:
-                        numerator = _as_float(
-                            report.get("numerator")
-                        )
-                        denominator = _as_float(
-                            report.get("denominator")
-                        )
+                    continue
 
-                        if (
-                            numerator is None
-                            or denominator is None
-                            or denominator <= 0
-                        ):
-                            secondary_missing = True
-                            continue
+                for report in matching_secondary:
+                    numerator = _as_float(report.get("numerator"))
+                    denominator = _as_float(report.get("denominator"))
+                    window = _as_float(report.get("window_days"))
 
-                        secondary_records += 1
-                        secondary_numerator += numerator
-                        secondary_denominator += denominator
+                    if (
+                        numerator is None
+                        or denominator is None
+                        or denominator <= 0
+                    ):
+                        continue
 
-                        if report.get("availability_status") != "confirmed":
-                            secondary_pending = True
+                    window_key = (
+                        int(window) if window is not None else None
+                    )
 
-                        report_id = str(
-                            report.get("source_id")
-                            or report.get("report_id")
-                            or ""
-                        )
+                    group = secondary_groups.setdefault(
+                        window_key,
+                        {
+                            "numerator": 0.0,
+                            "denominator": 0.0,
+                            "records": 0,
+                            "pending": False,
+                            "missing": False,
+                        },
+                    )
 
-                        if report_id:
-                            comparison_evidence.append({
-                                "source_id": report_id,
-                                "detail": (
-                                    f"{comparison_id} / {arm_id}: "
-                                    f"{metric if (metric := secondary_metric) else 'secondary metric'} "
-                                    f"had {numerator:g}/{denominator:g} "
-                                    f"for {delivery_id}."
-                                ),
-                            })
+                    group["numerator"] += numerator
+                    group["denominator"] += denominator
+                    group["records"] += 1
+
+                    if report.get("availability_status") != "confirmed":
+                        group["pending"] = True
+
+                    report_id = str(
+                        report.get("source_id")
+                        or report.get("report_id")
+                        or ""
+                    )
+
+                    if report_id:
+                        comparison_evidence.append({
+                            "source_id": report_id,
+                            "detail": (
+                                f"{comparison_id}/{arm_id}: "
+                                f"{secondary_metric} "
+                                f"{numerator:g}/{denominator:g}, "
+                                f"{window_key}-day window, "
+                                f"for {delivery_id}."
+                            ),
+                        })
 
             primary_status = (
                 "unavailable"
@@ -401,25 +465,82 @@ def analyze_ab_tests(
                 outcome_total if outcome_records > 0 else None
             )
 
-            secondary_status = (
-                "unavailable"
-                if secondary_records == 0
-                else "pending"
-                if secondary_pending or secondary_missing
-                else "confirmed"
-            )
+            # Only pool a single common reporting window.
+            # Different windows are not directly comparable.
+            valid_groups = [
+                (window, group)
+                for window, group in secondary_groups.items()
+                if group["records"] > 0
+            ]
 
-            secondary_value = (
-                100.0 * secondary_numerator / secondary_denominator
-                if secondary_records > 0 and secondary_denominator > 0
-                else None
-            )
+            selected_window = None
+            selected_group = None
 
-            meets_limit = _meets_limit(
-                secondary_value,
-                operator,
-                limit,
-            )
+            if len(valid_groups) == 1:
+                selected_window, selected_group = valid_groups[0]
+            elif len(valid_groups) > 1:
+                selected_group = None
+
+            if selected_group is None:
+                secondary_numerator = None
+                secondary_denominator = None
+                secondary_value = None
+                secondary_status = (
+                    "unavailable"
+                    if not valid_groups
+                    else "incomparable_reporting_windows"
+                )
+                meets_limit = None
+            else:
+                secondary_numerator = selected_group["numerator"]
+                secondary_denominator = selected_group["denominator"]
+                secondary_value = (
+                    100.0 * secondary_numerator
+                    / secondary_denominator
+                )
+                secondary_status = (
+                    "pending"
+                    if selected_group["pending"]
+                    else "confirmed"
+                )
+                meets_limit = _meets_limit(
+                    secondary_value,
+                    operator,
+                    limit,
+                )
+
+            arm_results.append({
+                "arm_id": arm_id,
+                "delivery_ids": delivery_ids,
+                "spend_usd": round(total_spend, 2),
+                "primary": {
+                    "name": success_event,
+                    "value": outcome_value,
+                    "unit": "outcomes",
+                    "status": primary_status,
+                },
+                "cost_per_outcome_usd": (
+                    round(total_spend / outcome_value, 2)
+                    if outcome_value is not None and outcome_value > 0
+                    else None
+                ),
+                "secondary": {
+                    "name": secondary_metric,
+                    "numerator": secondary_numerator,
+                    "denominator": secondary_denominator,
+                    "value": (
+                        round(secondary_value, 4)
+                        if secondary_value is not None
+                        else None
+                    ),
+                    "unit": "percent",
+                    "window_days": selected_window,
+                    "status": secondary_status,
+                    "operator": operator,
+                    "limit": limit,
+                    "meets_limit": meets_limit,
+                },
+            })
 
             arm_findings.append(
                 _format_arm_finding(
@@ -428,7 +549,14 @@ def analyze_ab_tests(
                     spend=total_spend,
                     outcome_count=outcome_value,
                     primary_status=primary_status,
+                    secondary_numerator=secondary_numerator,
+                    secondary_denominator=secondary_denominator,
                     secondary_value=secondary_value,
+                    secondary_window=(
+                        str(selected_window)
+                        if selected_window is not None
+                        else None
+                    ),
                     secondary_status=secondary_status,
                     secondary_metric=secondary_metric,
                     operator=operator,
@@ -440,9 +568,17 @@ def analyze_ab_tests(
         if not comparison_evidence:
             continue
 
+        randomization_status, randomization_note = (
+            _randomization_assessment(assignment_methods)
+        )
+
         finding = (
             f"Primary event: {success_event}. "
             + " ".join(arm_findings)
+            + f" Assignment assessment: {randomization_status}. "
+            + randomization_note
+            + " Results are descriptive; statistical significance "
+            "has not been established."
         )
 
         comparisons.append({
@@ -451,12 +587,14 @@ def analyze_ab_tests(
             "arms": arm_ids,
             "varied": sorted(varied),
             "held_fixed": sorted(held_fixed),
+            "assignment_methods": assignment_methods,
+            "randomization_status": randomization_status,
+            "arm_results": arm_results,
             "finding": finding,
         })
 
         evidence.extend(comparison_evidence)
 
-    # Remove duplicate evidence records while preserving order.
     seen: set[tuple[str, str]] = set()
     unique_evidence: list[dict[str, str]] = []
 
