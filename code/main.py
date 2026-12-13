@@ -17,6 +17,7 @@ from fixed_option_validator import validate_fixed_option_selection
 from graph_builder import GraphBuilder
 from graph_query import SubgraphExtractor
 from optimizer import BudgetOptimizer
+from ab_test_analyzer import analyze_ab_tests
 from utils import save_output
 from validator import validate_allocation
 
@@ -167,6 +168,40 @@ def normalize_evidence(optimizer):
             ]
 
     return evidence_refs, evidence_details
+
+
+def merge_evidence(existing, additional):
+    """Merge structured evidence while preserving order and uniqueness."""
+    merged = []
+    seen = set()
+
+    for item in (existing or []) + (additional or []):
+        if isinstance(item, dict):
+            source_id = str(item.get("source_id", "")).strip()
+
+            if not source_id:
+                continue
+
+            if source_id in seen:
+                continue
+
+            seen.add(source_id)
+            merged.append(item)
+
+        else:
+            source_id = str(item).strip()
+
+            if not source_id or source_id in seen:
+                continue
+
+            seen.add(source_id)
+
+            merged.append({
+                "source_id": source_id,
+                "detail": "",
+            })
+
+    return merged
 
 
 def select_debug_requests(
@@ -432,6 +467,7 @@ def main() -> None:
     results: list[dict[str, Any]] = []
     extraction_summary = Counter()
     allocation_method_counts = Counter()
+    total_ab_comparisons = 0
 
     # ---------------------------------------------------------
     # 4. Process selected requests
@@ -682,6 +718,35 @@ def main() -> None:
             )
 
         # -----------------------------------------------------
+        # 4C.5 Analyze completed A/B tests
+        # -----------------------------------------------------
+
+        print("\n--- A/B TEST ANALYSIS ---")
+
+        ab_comparisons, ab_evidence = analyze_ab_tests(
+            subgraph=subG,
+            request=req.to_dict(),
+        )
+
+        # Add A/B evidence to the existing optimizer evidence.
+        evidence_details = merge_evidence(
+            evidence_details,
+            ab_evidence,
+        )
+
+        total_ab_comparisons += len(ab_comparisons)
+
+        print(
+            "Completed A/B comparisons analyzed: "
+            f"{len(ab_comparisons)}"
+        )
+
+        if ab_comparisons:
+            print(json_safe(ab_comparisons))
+        else:
+            print("No relevant completed A/B comparisons found.")
+
+        # -----------------------------------------------------
         # 4D. Print diagnostics and results
         # -----------------------------------------------------
 
@@ -693,6 +758,9 @@ def main() -> None:
 
         print("\n--- DECISION METRICS ---")
         print(json_safe(metrics))
+
+        print("\n--- A/B COMPARISONS ---")
+        print(json_safe(ab_comparisons))
 
         print("\n--- EVIDENCE REFERENCES ---")
         print(json_safe(evidence_details))
@@ -768,7 +836,8 @@ def main() -> None:
 
                 "creative_recommendations_json": json_safe([]),
 
-                "comparisons_json": json_safe([]),
+                # Store completed A/B analysis here.
+                "comparisons_json": json_safe(ab_comparisons),
 
                 "evidence_refs_json": json_safe(
                     evidence_details
@@ -783,6 +852,7 @@ def main() -> None:
         print(f"Allocation method: {allocation_method}")
         print(f"Allocated: ${allocated:.2f}")
         print(f"Unallocated: ${unallocated:.2f}")
+        print(f"A/B comparisons: {len(ab_comparisons)}")
 
     # ---------------------------------------------------------
     # 5. Save results
@@ -850,7 +920,8 @@ def main() -> None:
         if key.startswith("node:"):
             print(f"  {key.replace('node:', '')}: {value}")
 
-    print(f"\nOutput rows: {len(results)}")
+    print(f"\nTotal completed A/B comparisons: {total_ab_comparisons}")
+    print(f"Output rows: {len(results)}")
     print(f"\nOutput file: {output_path}")
     print("\nPipeline completed successfully.")
 
