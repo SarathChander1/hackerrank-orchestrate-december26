@@ -17,12 +17,26 @@ from optimizer import BudgetOptimizer
 from utils import save_output
 
 
-EXPECTED_REQUEST_COUNT = 500
-DEBUG_FIRST_N_CASES = 5
+# =============================================================
+# CONFIGURATION
+# =============================================================
 
+EXPECTED_REQUEST_COUNT = 500
+
+# True: process first five requests + case_36 + case_37.
+# False: process all 500 requests.
+DEBUG_MODE = True
+
+EXTRA_DEBUG_CASES = {"case_36", "case_37"}
+
+OUTPUT_DIR = Path("output")
+
+
+# =============================================================
+# HELPER FUNCTIONS
+# =============================================================
 
 def parse_bool(value: Any, default: bool) -> bool:
-    """Parse CSV boolean-like values without treating 'False' as True."""
     if value is None or pd.isna(value):
         return default
 
@@ -44,7 +58,6 @@ def parse_bool(value: Any, default: bool) -> bool:
 
 
 def parse_float(value: Any, default: float) -> float:
-    """Safely parse numeric CSV values."""
     if value is None or pd.isna(value):
         return default
 
@@ -55,7 +68,6 @@ def parse_float(value: Any, default: float) -> float:
 
 
 def get_node_counts(graph) -> dict[str, int]:
-    """Count node types in an extracted case graph."""
     counts = Counter(
         data.get("type", "Unknown")
         for _, data in graph.nodes(data=True)
@@ -65,19 +77,23 @@ def get_node_counts(graph) -> dict[str, int]:
 
 
 def validate_requests(requests: pd.DataFrame) -> None:
-    """Validate the minimum required input columns and request count."""
     required_columns = {
         "case_id",
         "campaign_id",
         "as_of",
         "budget_usd",
+        "objective",
+        "success_event",
+        "secondary_metric",
+        "secondary_operator",
+        "secondary_limit_pct",
     }
 
     missing_columns = required_columns - set(requests.columns)
 
     if missing_columns:
         raise ValueError(
-            f"marketing_requests.csv is missing columns: "
+            "marketing_requests.csv is missing required columns: "
             f"{sorted(missing_columns)}"
         )
 
@@ -100,8 +116,81 @@ def validate_requests(requests: pd.DataFrame) -> None:
             f"Duplicate case IDs found: {duplicates[:10]}"
         )
 
+    if (pd.to_numeric(requests["budget_usd"], errors="coerce").isna()).any():
+        raise ValueError("Found missing or invalid budget_usd values.")
+
+
+def json_safe(value: Any) -> str:
+    """Serialize objects safely for CSV JSON columns."""
+    return json.dumps(
+        value,
+        ensure_ascii=False,
+        default=str,
+    )
+
+
+def normalize_evidence(optimizer):
+    """
+    Normalize evidence into:
+      - string IDs for the existing explainer
+      - structured objects for debug/output.
+    """
+    raw_refs = optimizer.get_evidence_refs()
+
+    if raw_refs and isinstance(raw_refs[0], dict):
+        evidence_details = raw_refs
+        evidence_refs = [
+            item.get("source_id", "")
+            for item in evidence_details
+        ]
+    else:
+        evidence_refs = raw_refs or []
+
+        if hasattr(optimizer, "get_evidence_details"):
+            evidence_details = optimizer.get_evidence_details()
+        else:
+            evidence_details = [
+                {"source_id": ref, "detail": ""}
+                for ref in evidence_refs
+            ]
+
+    return evidence_refs, evidence_details
+
+
+def select_debug_requests(
+    requests: pd.DataFrame,
+) -> pd.DataFrame:
+    """Select the first five requests and two important test cases."""
+
+    first_five = set(
+        requests.head(5)["case_id"].astype(str)
+    )
+
+    selected_cases = first_five | EXTRA_DEBUG_CASES
+
+    available_cases = set(requests["case_id"].astype(str))
+
+    missing_debug_cases = EXTRA_DEBUG_CASES - available_cases
+
+    if missing_debug_cases:
+        print(
+            "WARNING: These requested debug cases were not found: "
+            f"{sorted(missing_debug_cases)}"
+        )
+
+    selected = requests[
+        requests["case_id"].astype(str).isin(selected_cases)
+    ].copy()
+
+    return selected
+
+
+# =============================================================
+# MAIN PIPELINE
+# =============================================================
 
 def main() -> None:
+
     dataset_dir = Path(DATASET_DIR).resolve()
     requests_path = dataset_dir / "marketing_requests.csv"
 
@@ -110,15 +199,40 @@ def main() -> None:
             f"Marketing requests file not found: {requests_path}"
         )
 
-    print("=" * 70)
-    print("CAMPAIGN BUDGET ALLOCATION")
-    print("=" * 70)
+    print("=" * 75)
+    print("CAMPAIGN BUDGET ALLOCATION PIPELINE")
+    print("=" * 75)
 
     # ---------------------------------------------------------
-    # 1. Build the master evidence graph
+    # 1. Load and validate requests
     # ---------------------------------------------------------
 
-    print("\n[1/4] Building master evidence graph...")
+    print("\n[1/5] Loading marketing requests...")
+
+    all_requests = pd.read_csv(requests_path)
+
+    validate_requests(all_requests)
+
+    print(f"Total input requests: {len(all_requests)}")
+
+    if DEBUG_MODE:
+        requests = select_debug_requests(all_requests)
+
+        print("\nDEBUG MODE ENABLED")
+        print(f"Selected requests: {len(requests)}")
+        print(
+            "Selected case IDs:",
+            requests["case_id"].astype(str).tolist(),
+        )
+    else:
+        requests = all_requests.copy()
+        print("FULL MODE ENABLED: Processing all 500 requests.")
+
+    # ---------------------------------------------------------
+    # 2. Build master evidence graph
+    # ---------------------------------------------------------
+
+    print("\n[2/5] Building master evidence graph...")
 
     builder = GraphBuilder(dataset_dir)
     G = builder.get_full_graph()
@@ -129,32 +243,33 @@ def main() -> None:
     master_counts = get_node_counts(G)
 
     print("\nMaster graph node types:")
+
     for node_type, count in master_counts.items():
         print(f"  {node_type}: {count}")
 
     # ---------------------------------------------------------
-    # 2. Load and validate requests
+    # 3. Initialize pipeline
     # ---------------------------------------------------------
 
-    print("\n[2/4] Loading marketing requests...")
-
-    requests = pd.read_csv(requests_path)
-    validate_requests(requests)
-
-    print(f"Loaded requests: {len(requests)}")
+    print("\n[3/5] Initializing optimizer and explainer...")
 
     explainer = Explainer(llm_client=None)
-    results: list[dict[str, Any]] = []
 
+    results: list[dict[str, Any]] = []
     extraction_summary = Counter()
 
     # ---------------------------------------------------------
-    # 3. Process each request
+    # 4. Process selected requests
     # ---------------------------------------------------------
 
-    print("\n[3/4] Processing requests...")
+    print("\n[4/5] Processing requests...")
 
-    for index, req in requests.iterrows():
+    total_requests = len(requests)
+
+    for position, (_, req) in enumerate(
+        requests.iterrows(),
+        start=1,
+    ):
 
         case_id = str(req["case_id"]).strip()
         campaign_id = str(req["campaign_id"]).strip()
@@ -174,12 +289,31 @@ def main() -> None:
 
         if budget_usd < 0:
             raise ValueError(
-                f"Negative budget for case {case_id}: {budget_usd}"
+                f"Negative budget for {case_id}: {budget_usd}"
             )
 
-        # IMPORTANT:
-        # The extractor is case-first, not campaign-first.
-        # Pass case_id here, NOT campaign_id.
+        print("\n" + "=" * 75)
+        print(
+            f"REQUEST {position}/{total_requests}: {case_id}"
+        )
+        print("=" * 75)
+
+        print(f"Campaign: {campaign_id}")
+        print(f"As of: {as_of}")
+        print(f"Budget: ${budget_usd:.2f}")
+        print(f"Objective: {req.get('objective')}")
+        print(f"Success event: {req.get('success_event')}")
+        print(f"Secondary metric: {req.get('secondary_metric')}")
+        print(
+            f"Secondary constraint: "
+            f"{req.get('secondary_operator')} "
+            f"{req.get('secondary_limit_pct')}%"
+        )
+
+        # -----------------------------------------------------
+        # 4A. Extract case-specific evidence graph
+        # -----------------------------------------------------
+
         subG = SubgraphExtractor.extract(
             G,
             case_id,
@@ -195,38 +329,118 @@ def main() -> None:
         for node_type, count in node_counts.items():
             extraction_summary[f"node:{node_type}"] += count
 
-        # Print detailed diagnostics for the first few cases.
-        if index < DEBUG_FIRST_N_CASES:
-            print("\n" + "-" * 60)
-            print(f"Request {index + 1}")
-            print(f"Case ID: {case_id}")
-            print(f"Campaign ID: {campaign_id}")
-            print(f"As of: {as_of}")
-            print(f"Budget: ${budget_usd:.2f}")
-            print(f"Extracted nodes: {subG.number_of_nodes()}")
-            print(f"Extracted edges: {subG.number_of_edges()}")
-            print(f"Node counts: {node_counts}")
+        print("\n--- EXTRACTED GRAPH ---")
+        print(f"Nodes: {subG.number_of_nodes()}")
+        print(f"Edges: {subG.number_of_edges()}")
+        print(f"Node counts: {node_counts}")
 
-            errors = subG.graph.get("extraction_errors", [])
-            if errors:
-                print(f"Extraction errors: {errors}")
+        extraction_errors = subG.graph.get(
+            "extraction_errors",
+            [],
+        )
 
-            print("-" * 60)
+        if extraction_errors:
+            print("Extraction errors:")
+            print(json_safe(extraction_errors))
 
         # -----------------------------------------------------
-        # 4. Run optimizer
+        # 4B. Initialize optimizer
         # -----------------------------------------------------
 
         optimizer = BudgetOptimizer(
             subG,
+            request=req,
+            campaign_id=campaign_id,
             guardrail_limit=guardrail_limit,
             allow_testing=allow_testing,
         )
 
+        # -----------------------------------------------------
+        # 4C. Solve allocation
+        # -----------------------------------------------------
+
         allocation = optimizer.solve(budget_usd)
 
-        evidence_refs = optimizer.get_evidence_refs()
-        metrics = optimizer.get_metrics()
+        # -----------------------------------------------------
+        # 4D. Collect diagnostics and metrics
+        # -----------------------------------------------------
+
+        candidate_diagnostics = (
+            optimizer.get_candidate_diagnostics()
+        )
+
+        if hasattr(optimizer, "get_decision_metrics"):
+            metrics = optimizer.get_decision_metrics()
+        else:
+            metrics = optimizer.get_metrics()
+
+        evidence_refs, evidence_details = normalize_evidence(
+            optimizer
+        )
+
+        # -----------------------------------------------------
+        # 4E. Print optimizer diagnostics
+        # -----------------------------------------------------
+
+        print("\n--- CANDIDATE DIAGNOSTICS ---")
+
+        print(
+            json_safe(candidate_diagnostics)
+        )
+
+        print("\n--- ALLOCATION RESULT ---")
+
+        print(json_safe(allocation))
+
+        print("\n--- DECISION METRICS ---")
+
+        print(json_safe(metrics))
+
+        print("\n--- EVIDENCE REFERENCES ---")
+
+        print(json_safe(evidence_details))
+
+        # -----------------------------------------------------
+        # 4F. Budget reconciliation check
+        # -----------------------------------------------------
+
+        allocated = float(
+            allocation.get("total_allocated", 0.0)
+        )
+
+        unallocated = float(
+            allocation.get("unallocated", budget_usd)
+        )
+
+        reconciliation_difference = round(
+            budget_usd - allocated - unallocated,
+            2,
+        )
+
+        print("\n--- BUDGET RECONCILIATION ---")
+
+        print(f"Requested:  ${budget_usd:.2f}")
+        print(f"Allocated:  ${allocated:.2f}")
+        print(f"Unallocated:${unallocated:.2f}")
+        print(
+            f"Difference: ${reconciliation_difference:.2f}"
+        )
+
+        if abs(reconciliation_difference) > 0.01:
+            raise RuntimeError(
+                f"Budget reconciliation failed for {case_id}: "
+                f"{reconciliation_difference}"
+            )
+
+        if allocated < -0.01 or unallocated < -0.01:
+            raise RuntimeError(
+                f"Negative allocation or unallocated budget "
+                f"for {case_id}."
+            )
+
+        # -----------------------------------------------------
+        # 4G. Generate rationale
+        # -----------------------------------------------------
 
         rationale = explainer.generate_rationale(
             allocation,
@@ -234,73 +448,124 @@ def main() -> None:
             metrics,
         )
 
-        # Keep the existing output format temporarily.
-        # The challenge's final required CSV schema still needs
-        # to be implemented after the optimizer is replaced.
+        # -----------------------------------------------------
+        # 4H. Store result
+        # -----------------------------------------------------
+
         results.append(
             {
                 "case_id": case_id,
                 "campaign_id": campaign_id,
                 "as_of": as_of,
-                "allocations_json": json.dumps(
-                    allocation.get("allocations", []),
-                    ensure_ascii=False,
+                "budget_usd": budget_usd,
+                "objective": req.get("objective"),
+
+                "allocations_json": json_safe(
+                    allocation.get("allocations", [])
                 ),
+
                 "unallocated_budget_usd": round(
-                    float(allocation.get("unallocated", budget_usd)),
+                    unallocated,
                     2,
                 ),
+
+                "total_allocated_usd": round(
+                    allocated,
+                    2,
+                ),
+
+                "decision_metrics_json": json_safe(metrics),
+
+                "candidate_diagnostics_json": json_safe(
+                    candidate_diagnostics
+                ),
+
+                "creative_recommendations_json": json_safe([]),
+
+                "comparisons_json": json_safe([]),
+
+                "evidence_refs_json": json_safe(
+                    evidence_details
+                ),
+
                 "rationale": rationale,
-                "evidence_refs_json": json.dumps(
-                    evidence_refs,
-                    ensure_ascii=False,
-                ),
-                "metrics_json": json.dumps(
-                    metrics,
-                    ensure_ascii=False,
-                ),
             }
         )
 
-        if (index + 1) % 50 == 0:
-            print(f"Processed {index + 1}/{len(requests)} requests")
+        print("\n--- REQUEST COMPLETED ---")
+        print(f"Case: {case_id}")
+        print(f"Allocated: ${allocated:.2f}")
+        print(f"Unallocated: ${unallocated:.2f}")
 
     # ---------------------------------------------------------
-    # 5. Save output
+    # 5. Save results
     # ---------------------------------------------------------
 
-    print("\n[4/4] Saving results...")
+    print("\n[5/5] Saving results...")
 
-    if len(results) != EXPECTED_REQUEST_COUNT:
-        raise RuntimeError(
-            f"Expected {EXPECTED_REQUEST_COUNT} results, "
-            f"but generated {len(results)}."
+    OUTPUT_DIR.mkdir(
+        parents=True,
+        exist_ok=True,
+    )
+
+    results_df = pd.DataFrame(results)
+
+    if DEBUG_MODE:
+
+        output_path = OUTPUT_DIR / "debug_first_five.csv"
+
+        results_df.to_csv(
+            output_path,
+            index=False,
         )
 
-    output_path = save_output(results)
+    else:
 
-    print("\n" + "=" * 70)
+        if len(results) != EXPECTED_REQUEST_COUNT:
+            raise RuntimeError(
+                f"Expected {EXPECTED_REQUEST_COUNT} results, "
+                f"but generated {len(results)}."
+            )
+
+        output_path = save_output(results)
+
+    # ---------------------------------------------------------
+    # FINAL SUMMARY
+    # ---------------------------------------------------------
+
+    print("\n" + "=" * 75)
     print("PROCESSING SUMMARY")
-    print("=" * 70)
+    print("=" * 75)
 
-    print(f"Requests processed: {extraction_summary['cases_processed']}")
-    print(f"Total extracted nodes: {extraction_summary['nodes']}")
-    print(f"Total extracted edges: {extraction_summary['edges']}")
+    print(f"Debug mode: {DEBUG_MODE}")
+    print(f"Requests processed: {len(results)}")
+    print(f"Total graph nodes extracted: {extraction_summary['nodes']}")
+    print(f"Total graph edges extracted: {extraction_summary['edges']}")
 
     print("\nExtracted node totals:")
+
     for key, value in sorted(extraction_summary.items()):
         if key.startswith("node:"):
             print(f"  {key.replace('node:', '')}: {value}")
 
     print(f"\nOutput rows: {len(results)}")
-    print(f"Output file: {output_path}")
+    print(f"Output file: {output_path.resolve()}")
 
-    print("\nProcessing completed.")
+    print("\nPipeline completed successfully.")
 
+
+# =============================================================
+# ENTRY POINT
+# =============================================================
 
 if __name__ == "__main__":
+
     try:
         main()
+
     except Exception as exc:
-        print(f"\nERROR: {exc}", file=sys.stderr)
+        print(
+            f"\nPIPELINE ERROR: {exc}",
+            file=sys.stderr,
+        )
         raise
