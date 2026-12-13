@@ -318,7 +318,9 @@ class BudgetOptimizer:
                 self._evidence(lattrs.get("source_id") or lid,
                                f"Active spend/capacity limit for {p['ad_id']} in {p['scope_id']}: max_spend_usd={cap}.")
 
-            p["max_spend"] = min(p["scope_cap"], ad_cap)
+            p["ad_limit_cap"] = ad_cap
+            p["placement_cap"] = min(p["scope_cap"], ad_cap)
+            p["max_spend"] = p["placement_cap"]
 
             if p["has_sec"] and p["sec_den"] > 0:
                 p["secondary_rate"] = 100.0 * p["sec_num"] / p["sec_den"]
@@ -438,6 +440,7 @@ class BudgetOptimizer:
         ), reverse=True)
 
         remaining = budget
+        remaining_testing_budget = self.test_cap
         scope_spend = defaultdict(float)
         allocations = []
         for p in candidates:
@@ -446,6 +449,9 @@ class BudgetOptimizer:
             cap = p["scope_cap"]
             scope_room = max(0.0, cap - scope_spend[p["scope_id"]]) if math.isfinite(cap) else remaining
             amount = min(remaining, scope_room, p["max_spend"])
+
+            if p["status"] == "testing_only":
+                amount = min(amount, remaining_testing_budget)
             amount = math.floor((amount + 1e-9) * 100) / 100
             if amount < 0.01:
                 continue
@@ -456,6 +462,11 @@ class BudgetOptimizer:
             })
             scope_spend[p["scope_id"]] += amount
             remaining = max(0.0, remaining - amount)
+            if p["status"] == "testing_only":
+                remaining_testing_budget = max(
+                    0.0,
+                    remaining_testing_budget - amount,
+                )
             self._evidence(p["ad"].get("source_id") or p["ad_id"],
                            f"Selected {p['ad_id']} for approved scope {p['scope_id']}.")
             for did in p["delivery_ids"]:
@@ -495,6 +506,7 @@ class BudgetOptimizer:
         return list(self.decision_metrics)
 
     def get_candidate_diagnostics(self):
+        
         return [{
             "ad_variant_id": p["ad_id"],
             "scope_id": p["scope_id"],
@@ -506,11 +518,23 @@ class BudgetOptimizer:
             "cost_per_outcome_usd": p["cpo"],
             "secondary_rate_pct": p["secondary_rate"],
             "secondary_meets_limit": p["secondary_pass"],
-            "max_spend_usd": None if math.isinf(p["max_spend"]) else p["max_spend"],
+            "scope_cap_usd": (
+                None if math.isinf(p["scope_cap"]) else p["scope_cap"]
+            ),
+            "ad_limit_cap_usd": (
+                None if math.isinf(p["ad_limit_cap"]) else p["ad_limit_cap"]
+            ),
+            "placement_cap_usd": (
+                None if math.isinf(p["placement_cap"]) else p["placement_cap"]
+            ),
+            "max_spend_usd": (
+                None if math.isinf(p["max_spend"]) else p["max_spend"]
+            ),
             "unit_contribution_usd": p["unit_contribution"],
             "marginal_score": p["score"],
             "delivery_ids": list(p["delivery_ids"]),
             "outcome_report_ids": list(p["outcome_refs"]),
             "secondary_report_ids": list(p["secondary_refs"]),
             "ad_limit_ids": list(p["limit_ids"]),
+            "scope_eligible": _bool(p["scope"].get("eligible")) is True,
         } for p in self.pairs]

@@ -1,6 +1,6 @@
 
 from __future__ import annotations
-
+from validator import validate_allocation
 import json
 import sys
 from collections import Counter
@@ -368,6 +368,20 @@ def main() -> None:
         candidate_diagnostics = (
             optimizer.get_candidate_diagnostics()
         )
+        # -----------------------------------------------------
+        # Independent allocation validation
+        # -----------------------------------------------------
+
+        validation = validate_allocation(
+            allocation=allocation,
+            budget_usd=budget_usd,
+            candidate_diagnostics=candidate_diagnostics,
+            testing_only_max_budget=optimizer.test_cap,
+        )
+
+        print("\n--- INDEPENDENT VALIDATION ---")
+        print(json_safe(validation))
+        print("All allocation constraints passed.")
 
         if hasattr(optimizer, "get_decision_metrics"):
             metrics = optimizer.get_decision_metrics()
