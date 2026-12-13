@@ -1,6 +1,6 @@
 
 from __future__ import annotations
-from validator import validate_allocation
+
 import json
 import sys
 from collections import Counter
@@ -10,11 +10,15 @@ from typing import Any
 import pandas as pd
 
 from config import DATASET_DIR, DEFAULT_GUARDRAIL_LIMIT
+from constraint_parser import parse_request_constraints
 from explainer import Explainer
+from fixed_option_optimizer import FixedOptionOptimizer
+from fixed_option_validator import validate_fixed_option_selection
 from graph_builder import GraphBuilder
 from graph_query import SubgraphExtractor
 from optimizer import BudgetOptimizer
 from utils import save_output
+from validator import validate_allocation
 
 
 # =============================================================
@@ -23,13 +27,16 @@ from utils import save_output
 
 EXPECTED_REQUEST_COUNT = 500
 
-# True: process first five requests + case_36 + case_37.
+# True: process selected debug cases.
 # False: process all 500 requests.
 DEBUG_MODE = True
 
-EXTRA_DEBUG_CASES = {"case_36", "case_37"}
-
-OUTPUT_DIR = Path("output")
+EXTRA_DEBUG_CASES = {
+    "case_36",
+    "case_37",
+    "case_293",
+    "case_442",
+}
 
 
 # =============================================================
@@ -116,7 +123,10 @@ def validate_requests(requests: pd.DataFrame) -> None:
             f"Duplicate case IDs found: {duplicates[:10]}"
         )
 
-    if (pd.to_numeric(requests["budget_usd"], errors="coerce").isna()).any():
+    if pd.to_numeric(
+        requests["budget_usd"],
+        errors="coerce",
+    ).isna().any():
         raise ValueError("Found missing or invalid budget_usd values.")
 
 
@@ -133,16 +143,18 @@ def normalize_evidence(optimizer):
     """
     Normalize evidence into:
       - string IDs for the existing explainer
-      - structured objects for debug/output.
+      - structured objects for output.
     """
     raw_refs = optimizer.get_evidence_refs()
 
     if raw_refs and isinstance(raw_refs[0], dict):
         evidence_details = raw_refs
+
         evidence_refs = [
             item.get("source_id", "")
             for item in evidence_details
         ]
+
     else:
         evidence_refs = raw_refs or []
 
@@ -160,7 +172,7 @@ def normalize_evidence(optimizer):
 def select_debug_requests(
     requests: pd.DataFrame,
 ) -> pd.DataFrame:
-    """Select the first five requests and two important test cases."""
+    """Select the first five requests and important test cases."""
 
     first_five = set(
         requests.head(5)["case_id"].astype(str)
@@ -178,11 +190,172 @@ def select_debug_requests(
             f"{sorted(missing_debug_cases)}"
         )
 
-    selected = requests[
+    return requests[
         requests["case_id"].astype(str).isin(selected_cases)
     ].copy()
 
-    return selected
+
+def get_fixed_option_evidence(subgraph, allocations):
+    """
+    Build evidence details for the scopes and active ad limits
+    used by selected fixed booking components.
+    """
+    evidence_refs = []
+    evidence_details = []
+
+    selected_scope_ids = {
+        str(item.get("scope", {}).get("scope_id"))
+        for item in allocations
+        if item.get("scope", {}).get("scope_id")
+    }
+
+    selected_ad_ids = {
+        str(item.get("ad_variant_id"))
+        for item in allocations
+        if item.get("ad_variant_id")
+    }
+
+    for _, attrs in subgraph.nodes(data=True):
+        node_type = attrs.get("type")
+
+        if node_type == "Scope":
+            scope_id = str(attrs.get("scope_id", ""))
+
+            if scope_id in selected_scope_ids:
+                evidence_refs.append(scope_id)
+
+                evidence_details.append({
+                    "source_id": scope_id,
+                    "detail": (
+                        f"Eligible scope for selected booking: "
+                        f"region={attrs.get('region')}, "
+                        f"max_spend_usd={attrs.get('max_spend_usd')}."
+                    ),
+                })
+
+        elif node_type == "AdLimit":
+            ad_id = str(attrs.get("ad_id", ""))
+            scope_id = str(attrs.get("scope_id", ""))
+
+            if (
+                ad_id in selected_ad_ids
+                and scope_id in selected_scope_ids
+            ):
+                limit_id = str(
+                    attrs.get("limit_id", "unknown_ad_limit")
+                )
+
+                evidence_refs.append(limit_id)
+
+                evidence_details.append({
+                    "source_id": limit_id,
+                    "detail": (
+                        f"Active ad spend limit for {ad_id} "
+                        f"in {scope_id}: "
+                        f"max_spend_usd={attrs.get('max_spend_usd')}."
+                    ),
+                })
+
+    return evidence_refs, evidence_details
+
+
+def build_fixed_option_metrics(
+    request,
+    parsed_constraints,
+    allocation,
+):
+    """Create a consistent decision-metrics structure."""
+
+    return {
+        "allocation_method": "fixed_indivisible_booking",
+        "objective": request.get("objective"),
+        "success_event": request.get("success_event"),
+        "selected_option_ids": allocation["selected_option_ids"],
+        "projected_outcomes": allocation["projected_outcomes"],
+        "projected_installs": allocation["projected_installs"],
+        "projected_uninstalls": allocation["projected_uninstalls"],
+        "combined_uninstall_rate_pct": (
+            allocation["combined_uninstall_rate_pct"]
+        ),
+        "secondary_limit_pct": (
+            parsed_constraints["explicit_guardrails"].get(
+                "secondary_limit_pct"
+            )
+        ),
+        "market_uninstall_cap_pct": (
+            parsed_constraints["explicit_guardrails"].get(
+                "market_uninstall_cap_pct"
+            )
+        ),
+        "market_metrics": allocation["market_metrics"],
+        "rejected_options": allocation["rejected_options"],
+        "total_allocated_usd": allocation["total_allocated"],
+        "unallocated_budget_usd": allocation["unallocated"],
+        "as_of": str(request.get("as_of")),
+    }
+
+
+def generate_fixed_option_rationale(
+    request,
+    allocation,
+    metrics,
+    validation,
+):
+    """Generate a deterministic rationale for signed booking options."""
+
+    selected = allocation["selected_option_ids"]
+
+    selected_text = (
+        ", ".join(selected)
+        if selected
+        else "no booking options"
+    )
+
+    objective = request.get(
+        "objective",
+        "requested objective",
+    )
+
+    combined_rate = allocation["combined_uninstall_rate_pct"]
+
+    rate_text = (
+        "unavailable"
+        if combined_rate is None
+        else f"{combined_rate:.2f}%"
+    )
+
+    market_limit = metrics.get("market_uninstall_cap_pct")
+    account_limit = metrics.get("secondary_limit_pct")
+
+    guardrail_text = (
+        f"The combined uninstall rate is {rate_text}."
+    )
+
+    if account_limit is not None:
+        guardrail_text += (
+            f" The account-wide limit is {account_limit:.2f}%."
+        )
+
+    if market_limit is not None:
+        guardrail_text += (
+            f" The per-market limit is {market_limit:.2f}%."
+        )
+
+    return (
+        f"Selected {selected_text} to optimize the signed projected "
+        f"outcomes for objective '{objective}'. "
+        f"The complete booking components allocate "
+        f"${allocation['total_allocated']:.2f} of the "
+        f"${float(request['budget_usd']):.2f} budget, leaving "
+        f"${allocation['unallocated']:.2f} unallocated. "
+        f"The signed plan projects "
+        f"{allocation['projected_outcomes']:g} qualifying outcomes "
+        f"from {allocation['projected_installs']:g} installs, "
+        f"with {allocation['projected_uninstalls']:g} uninstalls. "
+        f"{guardrail_text} "
+        f"Independent fixed-option validation: "
+        f"{'passed' if validation['valid'] else 'failed'}."
+    )
 
 
 # =============================================================
@@ -224,6 +397,7 @@ def main() -> None:
             "Selected case IDs:",
             requests["case_id"].astype(str).tolist(),
         )
+
     else:
         requests = all_requests.copy()
         print("FULL MODE ENABLED: Processing all 500 requests.")
@@ -257,6 +431,7 @@ def main() -> None:
 
     results: list[dict[str, Any]] = []
     extraction_summary = Counter()
+    allocation_method_counts = Counter()
 
     # ---------------------------------------------------------
     # 4. Process selected requests
@@ -293,9 +468,7 @@ def main() -> None:
             )
 
         print("\n" + "=" * 75)
-        print(
-            f"REQUEST {position}/{total_requests}: {case_id}"
-        )
+        print(f"REQUEST {position}/{total_requests}: {case_id}")
         print("=" * 75)
 
         print(f"Campaign: {campaign_id}")
@@ -311,7 +484,33 @@ def main() -> None:
         )
 
         # -----------------------------------------------------
-        # 4A. Extract case-specific evidence graph
+        # 4A. Parse request constraints
+        # -----------------------------------------------------
+
+        parsed_constraints = parse_request_constraints(
+            question=str(req.get("question", "")),
+            budget_usd=budget_usd,
+            objective=req.get("objective"),
+        )
+
+        fixed_config = parsed_constraints["fixed_options"]
+        is_fixed_option_request = fixed_config["has_fixed_options"]
+
+        print("\n--- REQUEST CONSTRAINTS ---")
+        print(f"Booking mode: {parsed_constraints['booking_mode']}")
+        print(f"Fixed options detected: {is_fixed_option_request}")
+
+        if is_fixed_option_request:
+            print(
+                "Available fixed options:",
+                [
+                    option["option_id"]
+                    for option in fixed_config["options"]
+                ],
+            )
+
+        # -----------------------------------------------------
+        # 4B. Extract case-specific evidence graph
         # -----------------------------------------------------
 
         subG = SubgraphExtractor.extract(
@@ -344,78 +543,162 @@ def main() -> None:
             print(json_safe(extraction_errors))
 
         # -----------------------------------------------------
-        # 4B. Initialize optimizer
+        # 4C. Select the correct optimizer
         # -----------------------------------------------------
 
-        optimizer = BudgetOptimizer(
-            subG,
-            request=req,
-            campaign_id=campaign_id,
-            guardrail_limit=guardrail_limit,
-            allow_testing=allow_testing,
-        )
+        if is_fixed_option_request:
 
-        # -----------------------------------------------------
-        # 4C. Solve allocation
-        # -----------------------------------------------------
+            allocation_method = "fixed_indivisible_booking"
+            allocation_method_counts[allocation_method] += 1
 
-        allocation = optimizer.solve(budget_usd)
+            print("\n--- FIXED OPTION OPTIMIZER ---")
 
-        # -----------------------------------------------------
-        # 4D. Collect diagnostics and metrics
-        # -----------------------------------------------------
+            guardrails = parsed_constraints["explicit_guardrails"]
 
-        candidate_diagnostics = (
-            optimizer.get_candidate_diagnostics()
-        )
-        # -----------------------------------------------------
-        # Independent allocation validation
-        # -----------------------------------------------------
+            optimizer = FixedOptionOptimizer(
+                subgraph=subG,
+                options=fixed_config["options"],
+                budget_usd=budget_usd,
+                secondary_limit_pct=guardrails.get(
+                    "secondary_limit_pct"
+                ),
+                market_uninstall_cap_pct=guardrails.get(
+                    "market_uninstall_cap_pct"
+                ),
+                as_of=as_of,
+            )
 
-        validation = validate_allocation(
-            allocation=allocation,
-            budget_usd=budget_usd,
-            candidate_diagnostics=candidate_diagnostics,
-            testing_only_max_budget=optimizer.test_cap,
-        )
+            allocation = optimizer.solve()
 
-        print("\n--- INDEPENDENT VALIDATION ---")
-        print(json_safe(validation))
-        print("All allocation constraints passed.")
+            candidate_diagnostics = {
+                "available_options": fixed_config["options"],
+                "rejected_options": allocation["rejected_options"],
+            }
 
-        if hasattr(optimizer, "get_decision_metrics"):
-            metrics = optimizer.get_decision_metrics()
+            metrics = build_fixed_option_metrics(
+                req,
+                parsed_constraints,
+                allocation,
+            )
+
+            evidence_refs, evidence_details = (
+                get_fixed_option_evidence(
+                    subG,
+                    allocation["allocations"],
+                )
+            )
+
+            # Independent fixed-option validation
+
+            validation = validate_fixed_option_selection(
+                selected_option_ids=allocation["selected_option_ids"],
+                available_options=fixed_config["options"],
+                budget_usd=budget_usd,
+                secondary_limit_pct=guardrails.get(
+                    "secondary_limit_pct"
+                ),
+                market_uninstall_cap_pct=guardrails.get(
+                    "market_uninstall_cap_pct"
+                ),
+                executed_components=allocation["executed_components"],
+            )
+
+            if not validation["valid"]:
+                raise ValueError(
+                    f"Fixed-option validation failed for {case_id}: "
+                    f"{validation['violations']}"
+                )
+
+            if not allocation["budget_valid"]:
+                raise ValueError(
+                    f"Fixed-option optimizer reported an invalid "
+                    f"budget for {case_id}."
+                )
+
+            print("\n--- FIXED OPTION VALIDATION ---")
+            print(json_safe(validation))
+
+            print("\n--- CAP AND ELIGIBILITY CHECKS ---")
+            print(
+                "Scope eligibility, cumulative scope caps, "
+                "and cumulative ad/scope caps were enforced "
+                "during option selection."
+            )
+
+            rationale = generate_fixed_option_rationale(
+                req,
+                allocation,
+                metrics,
+                validation,
+            )
+
         else:
-            metrics = optimizer.get_metrics()
 
-        evidence_refs, evidence_details = normalize_evidence(
-            optimizer
-        )
+            allocation_method = "continuous_evidence_ranked"
+            allocation_method_counts[allocation_method] += 1
+
+            print("\n--- CONTINUOUS BUDGET OPTIMIZER ---")
+
+            optimizer = BudgetOptimizer(
+                subG,
+                request=req,
+                campaign_id=campaign_id,
+                guardrail_limit=guardrail_limit,
+                allow_testing=allow_testing,
+            )
+
+            allocation = optimizer.solve(budget_usd)
+
+            candidate_diagnostics = (
+                optimizer.get_candidate_diagnostics()
+            )
+
+            # Independent continuous allocation validation
+
+            validation = validate_allocation(
+                allocation=allocation,
+                budget_usd=budget_usd,
+                candidate_diagnostics=candidate_diagnostics,
+                testing_only_max_budget=optimizer.test_cap,
+            )
+
+            print("\n--- INDEPENDENT VALIDATION ---")
+            print(json_safe(validation))
+            print("All allocation constraints passed.")
+
+            if hasattr(optimizer, "get_decision_metrics"):
+                metrics = optimizer.get_decision_metrics()
+            else:
+                metrics = optimizer.get_metrics()
+
+            evidence_refs, evidence_details = normalize_evidence(
+                optimizer
+            )
+
+            rationale = explainer.generate_rationale(
+                allocation,
+                evidence_refs,
+                metrics,
+            )
 
         # -----------------------------------------------------
-        # 4E. Print optimizer diagnostics
+        # 4D. Print diagnostics and results
         # -----------------------------------------------------
 
-        print("\n--- CANDIDATE DIAGNOSTICS ---")
-
-        print(
-            json_safe(candidate_diagnostics)
-        )
+        print("\n--- CANDIDATE / OPTION DIAGNOSTICS ---")
+        print(json_safe(candidate_diagnostics))
 
         print("\n--- ALLOCATION RESULT ---")
-
         print(json_safe(allocation))
 
         print("\n--- DECISION METRICS ---")
-
         print(json_safe(metrics))
 
         print("\n--- EVIDENCE REFERENCES ---")
-
         print(json_safe(evidence_details))
 
         # -----------------------------------------------------
-        # 4F. Budget reconciliation check
+        # 4E. Budget reconciliation
         # -----------------------------------------------------
 
         allocated = float(
@@ -432,7 +715,6 @@ def main() -> None:
         )
 
         print("\n--- BUDGET RECONCILIATION ---")
-
         print(f"Requested:  ${budget_usd:.2f}")
         print(f"Allocated:  ${allocated:.2f}")
         print(f"Unallocated:${unallocated:.2f}")
@@ -453,17 +735,7 @@ def main() -> None:
             )
 
         # -----------------------------------------------------
-        # 4G. Generate rationale
-        # -----------------------------------------------------
-
-        rationale = explainer.generate_rationale(
-            allocation,
-            evidence_refs,
-            metrics,
-        )
-
-        # -----------------------------------------------------
-        # 4H. Store result
+        # 4F. Store result
         # -----------------------------------------------------
 
         results.append(
@@ -508,6 +780,7 @@ def main() -> None:
 
         print("\n--- REQUEST COMPLETED ---")
         print(f"Case: {case_id}")
+        print(f"Allocation method: {allocation_method}")
         print(f"Allocated: ${allocated:.2f}")
         print(f"Unallocated: ${unallocated:.2f}")
 
@@ -517,20 +790,11 @@ def main() -> None:
 
     print("\n[5/5] Saving results...")
 
-    OUTPUT_DIR.mkdir(
-        parents=True,
-        exist_ok=True,
-    )
-
-    results_df = pd.DataFrame(results)
-
     if DEBUG_MODE:
 
-        output_path = OUTPUT_DIR / "debug_first_five.csv"
-
-        results_df.to_csv(
-            output_path,
-            index=False,
+        output_path = save_output(
+            results,
+            filename="debug_output.csv",
         )
 
     else:
@@ -541,7 +805,20 @@ def main() -> None:
                 f"but generated {len(results)}."
             )
 
+        case_ids = [
+            str(result["case_id"])
+            for result in results
+        ]
+
+        if len(set(case_ids)) != EXPECTED_REQUEST_COUNT:
+            raise RuntimeError(
+                "Duplicate case IDs detected in the final results."
+            )
+
         output_path = save_output(results)
+
+    print(f"Saved {len(results)} rows.")
+    print(f"Output file: {output_path}")
 
     # ---------------------------------------------------------
     # FINAL SUMMARY
@@ -553,8 +830,19 @@ def main() -> None:
 
     print(f"Debug mode: {DEBUG_MODE}")
     print(f"Requests processed: {len(results)}")
-    print(f"Total graph nodes extracted: {extraction_summary['nodes']}")
-    print(f"Total graph edges extracted: {extraction_summary['edges']}")
+    print(
+        f"Total graph nodes extracted: "
+        f"{extraction_summary['nodes']}"
+    )
+    print(
+        f"Total graph edges extracted: "
+        f"{extraction_summary['edges']}"
+    )
+
+    print("\nAllocation method totals:")
+
+    for method, count in sorted(allocation_method_counts.items()):
+        print(f"  {method}: {count}")
 
     print("\nExtracted node totals:")
 
@@ -563,8 +851,7 @@ def main() -> None:
             print(f"  {key.replace('node:', '')}: {value}")
 
     print(f"\nOutput rows: {len(results)}")
-    print(f"Output file: {output_path.resolve()}")
-
+    print(f"\nOutput file: {output_path}")
     print("\nPipeline completed successfully.")
 
 
